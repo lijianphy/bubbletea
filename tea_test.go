@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
 )
 
 type ctxImplodeMsg struct {
@@ -86,6 +88,41 @@ func TestTeaModel(t *testing.T) {
 
 	if buf.Len() == 0 {
 		t.Fatal("no output")
+	}
+}
+
+func TestStartupModeQueries(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		env           []string
+		sync, unicode int
+	}{
+		{"SSH", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-256color"}, 1, 0},
+		{"known SSH terminal", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-kitty"}, 1, 1},
+		{"local", []string{"TERM=xterm-256color"}, 1, 1},
+		{"Apple Terminal", []string{"TERM_PROGRAM=Apple_Terminal"}, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			p := NewProgram(&testModel{}, WithContext(ctx), WithEnvironment(tc.env),
+				WithInput(strings.NewReader("q")), WithOutput(&out))
+			if _, err := p.Run(); err != nil {
+				t.Fatal(err)
+			}
+			raw := out.String()
+			if got := strings.Count(raw, ansi.RequestModeSynchronizedOutput); got != tc.sync {
+				t.Errorf("mode 2026 queries = %d, want %d", got, tc.sync)
+			}
+			if got := strings.Count(raw, ansi.RequestModeUnicodeCore); got != tc.unicode {
+				t.Errorf("mode 2027 queries = %d, want %d", got, tc.unicode)
+			}
+			if strings.Contains(raw, ansi.SetModeSynchronizedOutput) {
+				t.Error("enabled synchronized output without a terminal reply")
+			}
+		})
 	}
 }
 

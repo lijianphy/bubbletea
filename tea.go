@@ -970,32 +970,27 @@ func (p *Program) execBatchMsg(msg BatchMsg) {
 	wg.Wait() // wait for all commands from batch msg to finish
 }
 
-// shouldQuerySynchronizedOutput determines whether the terminal should be
-// queried for various capabilities.
-//
-// This function checks for terminals that are known to support mode 2026,
-// while excluding SSH sessions which may be unreliable, unless it's a
-// known-good terminal like Windows Terminal.
-//
-// The function returns true for:
-//   - Terminals without TERM_PROGRAM set and not in SSH sessions
-//   - Windows Terminal (WT_SESSION is set)
-//   - Terminals with TERM_PROGRAM set (except Apple Terminal) and not in SSH sessions
-//   - Specific terminal types: ghostty, wezterm, alacritty, kitty, rio
-func shouldQuerySynchronizedOutput(environ uv.Environ) bool {
+// startupModeQueries selects which terminal modes to probe, not which to enable.
+func startupModeQueries(environ uv.Environ) string {
 	termType := environ.Getenv("TERM")
-	termProg, okTermProg := environ.LookupEnv("TERM_PROGRAM")
+	termProg := environ.Getenv("TERM_PROGRAM")
 	_, okSSHTTY := environ.LookupEnv("SSH_TTY")
 	_, okWTSession := environ.LookupEnv("WT_SESSION")
 
-	return (!okTermProg && !okSSHTTY) ||
-		okWTSession ||
-		(okTermProg && !strings.Contains(termProg, "Apple") && !okSSHTTY) ||
+	if (!okSSHTTY && !strings.Contains(termProg, "Apple")) || okWTSession ||
 		strings.Contains(termType, "ghostty") ||
 		strings.Contains(termType, "wezterm") ||
 		strings.Contains(termType, "alacritty") ||
 		strings.Contains(termType, "kitty") ||
-		strings.Contains(termType, "rio")
+		strings.Contains(termType, "rio") {
+		return ansi.RequestModeSynchronizedOutput + ansi.RequestModeUnicodeCore
+	}
+	if okSSHTTY {
+		// SSH can expose partial frames even when TERM is generic. Ask the
+		// terminal about synchronized output without changing width detection.
+		return ansi.RequestModeSynchronizedOutput
+	}
+	return ""
 }
 
 // Run initializes the program and runs its event loops, blocking until it gets
@@ -1120,12 +1115,10 @@ func (p *Program) Run() (returnModel Model, returnErr error) {
 	// Start the renderer.
 	p.startRenderer()
 
-	if !p.disableRenderer && shouldQuerySynchronizedOutput(p.environ) {
-		// Query for synchronized updates support (mode 2026) and unicode core
-		// (mode 2027). If the terminal supports it, the renderer will enable
-		// it once we get the response.
-		p.execute(ansi.RequestModeSynchronizedOutput +
-			ansi.RequestModeUnicodeCore)
+	if !p.disableRenderer {
+		if queries := startupModeQueries(p.environ); queries != "" {
+			p.execute(queries)
+		}
 	}
 
 	// Initialize the program.
