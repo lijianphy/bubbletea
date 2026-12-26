@@ -99,19 +99,31 @@ func TestStartupModeQueries(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		env           []string
+		noInput       bool
 		sync, unicode int
 	}{
-		{"SSH", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-256color"}, 1, 0},
-		{"known SSH terminal", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-kitty"}, 1, 1},
-		{"local", []string{"TERM=xterm-256color"}, 1, 1},
-		{"Apple Terminal", []string{"TERM_PROGRAM=Apple_Terminal"}, 0, 0},
+		{"SSH", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-256color"}, false, 1, 0},
+		{"known SSH terminal", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-kitty"}, false, 1, 1},
+		{"Apple Terminal over SSH", []string{"SSH_TTY=/dev/pts/1", "TERM_PROGRAM=Apple_Terminal"}, false, 0, 0},
+		{"SSH without input", []string{"SSH_TTY=/dev/pts/1", "TERM=xterm-256color"}, true, 0, 0},
+		{"local", []string{"TERM=xterm-256color"}, false, 1, 1},
+		{"Apple Terminal", []string{"TERM_PROGRAM=Apple_Terminal"}, false, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			p := NewProgram(&testModel{}, WithContext(ctx), WithEnvironment(tc.env),
-				WithInput(strings.NewReader("q")), WithOutput(&out))
+			opts := []ProgramOption{WithContext(ctx), WithEnvironment(tc.env), WithOutput(&out)}
+			if tc.noInput {
+				opts = append(opts, WithInput(nil))
+			} else {
+				opts = append(opts, WithInput(strings.NewReader("q")))
+			}
+			var model Model = &testModel{}
+			if tc.noInput {
+				model = quitModel{}
+			}
+			p := NewProgram(model, opts...)
 			if _, err := p.Run(); err != nil {
 				t.Fatal(err)
 			}
@@ -215,9 +227,11 @@ func TestTeaWaitQuit(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 5 {
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
 			p.Wait()
-		})
+			wg.Done()
+		}()
 	}
 	close(waitStarted)
 	wg.Wait()
@@ -267,9 +281,11 @@ func TestTeaWaitKill(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 5 {
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
 			p.Wait()
-		})
+			wg.Done()
+		}()
 	}
 	close(waitStarted)
 	wg.Wait()

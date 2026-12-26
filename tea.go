@@ -1042,14 +1042,6 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 			case printLineMessage:
 				p.keepWriteErr(p.renderer.insertAbove(msg.messageBody))
 
-			case printLineAfterRenderMessage:
-				if err := p.flush(); err != nil {
-					return model, err
-				}
-				if err := p.renderer.insertAboveAfterRender(msg.messageBody); err != nil {
-					return model, err
-				}
-
 			case clearScreenMsg:
 				p.renderer.clearScreen()
 
@@ -1139,7 +1131,10 @@ func (p *Program) execBatchMsg(msg BatchMsg) {
 		if cmd == nil {
 			continue
 		}
-		wg.Go(func() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
 			if !p.disableCatchPanics {
 				defer func() {
 					if r := recover(); r != nil {
@@ -1157,7 +1152,7 @@ func (p *Program) execBatchMsg(msg BatchMsg) {
 			default:
 				p.Send(msg)
 			}
-		})
+		}()
 	}
 
 	wg.Wait() // wait for all commands from batch msg to finish
@@ -1189,19 +1184,6 @@ func shouldQuerySynchronizedOutput(environ uv.Environ) bool {
 		strings.Contains(termType, "alacritty") ||
 		strings.Contains(termType, "kitty") ||
 		strings.Contains(termType, "rio")
-}
-
-// startupModeQueries selects which terminal modes to probe, not which to enable.
-func startupModeQueries(environ uv.Environ) string {
-	if shouldQuerySynchronizedOutput(environ) {
-		return ansi.RequestModeSynchronizedOutput + ansi.RequestModeUnicodeCore
-	}
-	if _, okSSHTTY := environ.LookupEnv("SSH_TTY"); okSSHTTY {
-		// SSH can expose partial frames even when TERM is generic. Ask the
-		// terminal about synchronized output without changing width detection.
-		return ansi.RequestModeSynchronizedOutput
-	}
-	return ""
 }
 
 // Run initializes the program and runs its event loops, blocking until it gets
@@ -1393,8 +1375,17 @@ func (p *Program) Run() (returnModel Model, returnErr error) {
 	p.startRenderer()
 
 	if !p.disableRenderer {
-		if queries := startupModeQueries(p.environ); queries != "" {
-			p.executeQuery(queries)
+		if shouldQuerySynchronizedOutput(p.environ) {
+			// Query for synchronized updates support (mode 2026) and unicode core
+			// (mode 2027). If the terminal supports it, the renderer will enable
+			// it once we get the response.
+			p.executeQuery(ansi.RequestModeSynchronizedOutput +
+				ansi.RequestModeUnicodeCore)
+		} else if _, okSSHTTY := p.environ.LookupEnv("SSH_TTY"); okSSHTTY &&
+			!strings.Contains(p.environ.Getenv("TERM_PROGRAM"), "Apple") {
+			// SSH can expose partial frames even when TERM is generic. Ask the
+			// terminal about synchronized output without changing width detection.
+			p.executeQuery(ansi.RequestModeSynchronizedOutput)
 		}
 	}
 
@@ -1613,7 +1604,7 @@ func (p *Program) shutdown(kill bool) {
 
 // recoverFromPanic recovers from a panic, prints the stack trace, and restores
 // the terminal to a usable state.
-func (p *Program) recoverFromPanic(r any) {
+func (p *Program) recoverFromPanic(r interface{}) {
 	select {
 	case p.errs <- ErrProgramPanic:
 	default:
@@ -1638,14 +1629,14 @@ func (p *Program) recoverFromPanic(r any) {
 
 // recoverFromGoPanic recovers from a goroutine panic, prints a stack trace,
 // restores the terminal to a usable state, and signals the program to be killed.
-func (p *Program) recoverFromGoPanic(r any) {
+func (p *Program) recoverFromGoPanic(r interface{}) {
 	p.recoverFromGoPanicWithStack(r, debug.Stack())
 }
 
 // recoverFromGoPanicWithStack is [Program.recoverFromGoPanic] with the stack
 // captured at the panic site. The renderer ticker goroutine uses this because
 // it must not block in [Program.shutdown].
-func (p *Program) recoverFromGoPanicWithStack(r any, trace []byte) {
+func (p *Program) recoverFromGoPanicWithStack(r interface{}, trace []byte) {
 	select {
 	case p.errs <- ErrProgramPanic:
 	default:

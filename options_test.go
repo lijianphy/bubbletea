@@ -44,7 +44,8 @@ func TestOptions(t *testing.T) {
 
 	t.Run("external context", func(t *testing.T) {
 		t.Parallel()
-		extCtx := t.Context()
+		extCtx, extCancel := context.WithCancel(context.Background())
+		defer extCancel()
 
 		p := NewProgram(nil, WithContext(extCtx))
 		if p.externalCtx != extCtx || p.externalCtx == context.Background() {

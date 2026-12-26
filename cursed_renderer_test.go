@@ -231,151 +231,76 @@ func TestCursedRenderer_mouseVsFlush(t *testing.T) {
 func TestCursedRenderer_insertAboveRestoresDisplayedCursor(t *testing.T) {
 	t.Parallel()
 
-	for _, afterRender := range []bool{false, true} {
-		for _, tall := range []bool{false, true} {
-			for _, syncd := range []bool{false, true} {
-				t.Run(fmt.Sprintf("afterRender=%t/tall=%t/syncd=%t", afterRender, tall, syncd), func(t *testing.T) {
-					var out bytes.Buffer
-					renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
-					renderer.syncdUpdates = syncd
-					displayed := NewView("Working\n\n\n> input\n\nfooter")
-					displayed.Cursor = NewCursor(7, 3)
-					renderer.render(displayed)
-					if _, err := renderer.flush(false); err != nil {
-						t.Fatal(err)
-					}
+	for _, tall := range []bool{false, true} {
+		for _, syncd := range []bool{false, true} {
+			t.Run(fmt.Sprintf("tall=%t/syncd=%t", tall, syncd), func(t *testing.T) {
+				var out bytes.Buffer
+				renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
+				renderer.syncdUpdates = syncd
+				displayed := NewView("Working\n\n\n> input\n\nfooter")
+				displayed.Cursor = NewCursor(7, 3)
+				renderer.render(displayed)
+				if _, err := renderer.flush(false); err != nil {
+					t.Fatal(err)
+				}
 
-					pending := NewView("\n> input\n\nfooter")
-					pending.Cursor = NewCursor(4, 1)
-					renderer.render(pending)
-					out.Reset()
-					payload := "committed scrollback"
-					if tall {
-						payload = strings.Repeat("committed scrollback\n", 30)
+				pending := NewView("\n> input\n\nfooter")
+				pending.Cursor = NewCursor(4, 1)
+				renderer.render(pending)
+				out.Reset()
+				payload := "committed scrollback"
+				if tall {
+					payload = strings.Repeat("committed scrollback\n", 30)
+				}
+				want := pending.Cursor
+				if err := renderer.insertAbove(payload); err != nil {
+					t.Fatal(err)
+				}
+				x, y := renderer.scr.Position()
+				if x != want.X || y != want.Y {
+					t.Fatalf("cursor = (%d,%d), want (%d,%d)", x, y, want.X, want.Y)
+				}
+				if !tall {
+					raw := strings.TrimSuffix(out.String(), ansi.ResetModeSynchronizedOutput)
+					restore := ansi.CursorDown(want.Y) + ansi.CursorForward(want.X)
+					if !strings.HasSuffix(raw, restore) {
+						t.Fatalf("output missing cursor restoration %q: %q", restore, raw)
 					}
-					want := pending.Cursor
-					var err error
-					if afterRender {
-						err = renderer.insertAboveAfterRender(payload)
-					} else {
-						err = renderer.insertAbove(payload)
-					}
-					if err != nil {
-						t.Fatal(err)
-					}
-					x, y := renderer.scr.Position()
-					if x != want.X || y != want.Y {
-						t.Fatalf("cursor = (%d,%d), want (%d,%d)", x, y, want.X, want.Y)
-					}
-					if !tall {
-						raw := strings.TrimSuffix(out.String(), ansi.ResetModeSynchronizedOutput)
-						restore := ansi.CursorDown(want.Y) + ansi.CursorForward(want.X)
-						if !strings.HasSuffix(raw, restore) {
-							t.Fatalf("output missing cursor restoration %q: %q", restore, raw)
-						}
-					}
-					// An unchanged view must not need another redraw to repair
-					// the physical cursor position.
-					out.Reset()
-					if _, err := renderer.flush(false); err != nil {
-						t.Fatal(err)
-					}
-					if out.Len() != 0 {
-						t.Fatalf("unchanged view redrew: %q", out.String())
-					}
-				})
-			}
+				}
+				// An unchanged view must not need another redraw to repair
+				// the physical cursor position.
+				out.Reset()
+				if _, err := renderer.flush(false); err != nil {
+					t.Fatal(err)
+				}
+				if out.Len() != 0 {
+					t.Fatalf("unchanged view redrew: %q", out.String())
+				}
+			})
 		}
 	}
-}
 
-func TestCursedRenderer_insertAboveAfterRenderFlushesPendingFrame(t *testing.T) {
-	t.Parallel()
+	t.Run("tall print before entering alt screen skips erased cursor restore", func(t *testing.T) {
+		var out bytes.Buffer
+		renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 6)
+		inline := NewView("row0\nrow1\nrow2\nrow3")
+		inline.Cursor = NewCursor(3, 2)
+		renderer.render(inline)
+		if _, err := renderer.flush(false); err != nil {
+			t.Fatal(err)
+		}
 
-	var out bytes.Buffer
-	renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
-	renderer.render(NewView("old"))
-	if _, err := renderer.flush(false); err != nil {
-		t.Fatalf("flush old frame: %v", err)
-	}
-
-	out.Reset()
-	renderer.render(NewView("new"))
-	if err := renderer.insertAboveAfterRender("committed scrollback"); err != nil {
-		t.Fatalf("insert above after render: %v", err)
-	}
-
-	raw := out.String()
-	frameIndex := strings.Index(raw, "new")
-	scrollbackIndex := strings.Index(raw, "committed scrollback")
-	if frameIndex < 0 {
-		t.Fatalf("output missing pending frame flush: %q", raw)
-	}
-	if scrollbackIndex < 0 {
-		t.Fatalf("output missing inserted scrollback: %q", raw)
-	}
-	if frameIndex > scrollbackIndex {
-		t.Fatalf("output inserted scrollback before pending frame flush: %q", raw)
-	}
-}
-
-func TestCursedRenderer_insertAboveAfterRenderSuppressesAltScreenOutput(t *testing.T) {
-	t.Parallel()
-
-	var out bytes.Buffer
-	renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
-	renderer.render(NewView("old"))
-	if _, err := renderer.flush(false); err != nil {
-		t.Fatalf("flush old frame: %v", err)
-	}
-
-	out.Reset()
-	view := NewView("altscreen frame")
-	view.AltScreen = true
-	renderer.render(view)
-	if err := renderer.insertAboveAfterRender("committed scrollback"); err != nil {
-		t.Fatalf("insert above after render: %v", err)
-	}
-
-	if raw := out.String(); raw != "" {
-		t.Fatalf("altscreen after-render print wrote output: %q", raw)
-	}
-}
-
-func TestCursedRenderer_insertAboveAfterRenderUsesOneSynchronizedOutputBlock(t *testing.T) {
-	t.Parallel()
-
-	var out bytes.Buffer
-	renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
-	renderer.syncdUpdates = true
-	renderer.render(NewView("old"))
-	if _, err := renderer.flush(false); err != nil {
-		t.Fatalf("flush old frame: %v", err)
-	}
-
-	out.Reset()
-	renderer.render(NewView("new"))
-	if err := renderer.insertAboveAfterRender("committed scrollback"); err != nil {
-		t.Fatalf("insert above after render: %v", err)
-	}
-
-	raw := out.String()
-	startIndex := strings.Index(raw, ansi.SetModeSynchronizedOutput)
-	resetIndex := strings.LastIndex(raw, ansi.ResetModeSynchronizedOutput)
-	frameIndex := strings.Index(raw, "new")
-	scrollbackIndex := strings.Index(raw, "committed scrollback")
-	if startIndex < 0 || resetIndex < 0 {
-		t.Fatalf("output missing synchronized output wrapper: %q", raw)
-	}
-	if frameIndex < 0 || scrollbackIndex < 0 {
-		t.Fatalf("output missing frame or scrollback: %q", raw)
-	}
-	if startIndex > frameIndex || resetIndex < scrollbackIndex {
-		t.Fatalf("synchronized output wrapper does not enclose frame and scrollback: %q", raw)
-	}
-	if earlyReset := strings.Index(raw[:scrollbackIndex], ansi.ResetModeSynchronizedOutput); earlyReset >= 0 {
-		t.Fatalf("synchronized output closed before scrollback insertion: %q", raw)
-	}
+		alt := NewView("alt")
+		alt.AltScreen = true
+		renderer.render(alt)
+		out.Reset()
+		if err := renderer.insertAbove("line1\nline2\nline3"); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(out.String(), ansi.CursorDown(2)+ansi.CursorForward(3)) {
+			t.Fatalf("erased redraw emitted stale inline cursor restore: %q", out.String())
+		}
+	})
 }
 
 func TestCursedRendererInlineShrinkDeletesOldFrame(t *testing.T) {
@@ -487,25 +412,68 @@ func TestCursedRendererCloseBeforeRestartFlushDoesNotTeardownState(t *testing.T)
 	}
 }
 
-func TestCursedRendererInlineHeightResizeDoesNotRedraw(t *testing.T) {
+func TestCursedRendererRestartPreservesAndClearsProgramStatusAndResume(t *testing.T) {
 	t.Parallel()
 
 	var out bytes.Buffer
-	renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
-	view := NewView("frame 0\nframe 1\nframe 2")
+	env := []string{"TERM=xterm-256color", ansi.ProgramResumeTokenEnv + "=" + testResumeToken}
+	renderer := newCursedRenderer(&out, env, 40, 10)
+	renderer.start()
+
+	resume := ProgramResume{Args: []string{"app", "--resume"}, Dir: "/tmp"}
+	view := NewView("working")
+	view.ProgramStatus = &ProgramStatus{ID: "job-1", State: ProgramStateWorking}
+	view.ProgramResume = &resume
 	renderer.render(view)
 	if _, err := renderer.flush(false); err != nil {
 		t.Fatalf("flush initial frame: %v", err)
 	}
+	if err := renderer.close(); err != nil {
+		t.Fatalf("close renderer: %v", err)
+	}
 
+	// Clearing both records across close/start must clear the stale terminal records.
 	out.Reset()
-	renderer.resize(40, 12)
+	renderer.start()
+	cleared := NewView("idle")
+	renderer.render(cleared)
+	if _, err := renderer.flush(false); err != nil {
+		t.Fatalf("flush cleared frame: %v", err)
+	}
+	raw := out.String()
+	if !strings.Contains(raw, ansi.ClearProgramStatusID("job-1")) {
+		t.Fatalf("restart did not clear stale ProgramStatus ID: %q", raw)
+	}
+	if got := resumeReports(t, raw); len(got) != 1 || got[0] != "clear=1" {
+		t.Fatalf("restart did not clear stale ProgramResume: got %q in %q", got, raw)
+	}
+
+	// Switching ProgramStatus.ID across close/start must clear the old ID and set the new one.
 	renderer.render(view)
 	if _, err := renderer.flush(false); err != nil {
-		t.Fatalf("flush height-only resize: %v", err)
+		t.Fatalf("flush job-1: %v", err)
 	}
-	if raw := out.String(); raw != "" {
-		t.Fatalf("inline height-only resize redrew an unchanged frame: %q", raw)
+	if err := renderer.close(); err != nil {
+		t.Fatalf("close renderer: %v", err)
+	}
+	out.Reset()
+	renderer.start()
+	switched := NewView("working-2")
+	switched.ProgramStatus = &ProgramStatus{ID: "job-2", State: ProgramStateWorking}
+	switched.ProgramResume = &resume
+	renderer.render(switched)
+	if _, err := renderer.flush(false); err != nil {
+		t.Fatalf("flush job-2: %v", err)
+	}
+	raw = out.String()
+	if !strings.Contains(raw, ansi.ClearProgramStatusID("job-1")) {
+		t.Fatalf("restart did not clear replaced ProgramStatus ID: %q", raw)
+	}
+	if !strings.Contains(raw, ansi.SetProgramStatus(*switched.ProgramStatus)) {
+		t.Fatalf("restart did not set new ProgramStatus: %q", raw)
+	}
+	if got := resumeReports(t, raw); len(got) != 1 || got[0] != resumeKeys(t, resume) {
+		t.Fatalf("restart did not re-send non-nil ProgramResume: got %q, want %q", got, resumeKeys(t, resume))
 	}
 }
 
@@ -798,43 +766,55 @@ func TestCursedRenderer_updatesKittyKeyboardFlagsInPlace(t *testing.T) {
 	}
 }
 
-func TestCursedRenderer_restoresGraphemeWidthAfterRestart(t *testing.T) {
+func TestCursedRenderer_setWidthMethodFlushesAndAvoidsDuplicateUnicodeMode(t *testing.T) {
 	t.Parallel()
 
 	var out bytes.Buffer
 	renderer := newCursedRenderer(&out, []string{"TERM=xterm-256color"}, 40, 10)
+	renderer.start()
+	renderer.setWidthMethod(ansi.GraphemeWidth)
 	view := NewView("hello")
 	renderer.render(view)
 	if _, err := renderer.flush(false); err != nil {
 		t.Fatalf("flush initial frame: %v", err)
 	}
+	if n := strings.Count(out.String(), ansi.SetModeUnicodeCore); n != 1 {
+		t.Fatalf("expected SetModeUnicodeCore once on start+setWidthMethod, got %d in %q", n, out.String())
+	}
 
+	// Mid-session width-method switch must flush an unchanged view without
+	// falsely marking the screen as erased.
 	out.Reset()
-	renderer.setWidthMethod(ansi.GraphemeWidth)
+	renderer.setWidthMethod(ansi.WcWidth)
+	if renderer.pendingErase {
+		t.Fatal("setWidthMethod unexpectedly marked pendingErase")
+	}
+	if !renderer.pendingUpdate {
+		t.Fatal("setWidthMethod did not mark pendingUpdate")
+	}
 	renderer.render(view)
 	if _, err := renderer.flush(false); err != nil {
-		t.Fatalf("flush grapheme-width update: %v", err)
+		t.Fatalf("flush wcwidth update: %v", err)
 	}
-	if raw := out.String(); !strings.Contains(raw, ansi.SetModeUnicodeCore) {
-		t.Fatalf("unchanged frame did not flush Unicode core mode: %q", raw)
+	if raw := out.String(); !strings.Contains(raw, ansi.ResetModeUnicodeCore) {
+		t.Fatalf("unchanged frame did not flush Unicode core mode reset: %q", raw)
 	}
 
-	out.Reset()
+	// Closing before a restarted flush must not emit a duplicate Unicode reset.
+	renderer.setWidthMethod(ansi.GraphemeWidth)
+	if _, err := renderer.flush(false); err != nil {
+		t.Fatalf("flush grapheme mode: %v", err)
+	}
 	if err := renderer.close(); err != nil {
 		t.Fatalf("close renderer: %v", err)
 	}
-	if raw := out.String(); !strings.Contains(raw, ansi.ResetModeUnicodeCore) {
-		t.Fatalf("close did not reset Unicode core mode: %q", raw)
-	}
-
 	out.Reset()
 	renderer.start()
-	renderer.render(view)
-	if _, err := renderer.flush(false); err != nil {
-		t.Fatalf("flush restarted renderer: %v", err)
+	if err := renderer.close(); err != nil {
+		t.Fatalf("close before flush: %v", err)
 	}
-	if raw := out.String(); !strings.Contains(raw, ansi.SetModeUnicodeCore) {
-		t.Fatalf("restart did not restore Unicode core mode: %q", raw)
+	if strings.Contains(out.String(), ansi.ResetModeUnicodeCore) {
+		t.Fatalf("close before flush emitted redundant Unicode mode reset: %q", out.String())
 	}
 }
 

@@ -37,7 +37,8 @@ type cursedRenderer struct {
 	mapnl         bool
 	syncdUpdates  bool   // whether to use synchronized output mode for updates
 	needsRestore  bool   // terminal is at baseline and the next flush must reapply view state
-	forceFlush    bool   // renderer state changed and must bypass the unchanged-view fast path
+	pendingErase  bool   // screen was erased and the next flush must redraw
+	pendingUpdate bool   // renderer state changed and must bypass the unchanged-view fast path
 	viewStale     bool   // a resize occurred and we are waiting for render() to supply the new View
 	noInput       bool   // whether input is disabled, in which case keyboard enhancement queries are pointless
 	holdKeys      bool   // modifyOtherKeys is left off, see [cursedRenderer.holdModifyOtherKeys]
@@ -229,7 +230,7 @@ func (s *cursedRenderer) close() (err error) {
 		// when the process exits.
 	}
 
-	if s.cellbuf.Method == ansi.GraphemeWidth {
+	if !s.needsRestore && s.cellbuf.Method == ansi.GraphemeWidth {
 		// Make sure to turn off Unicode mode (2027)
 		_, _ = s.scr.WriteString(ansi.ResetModeUnicodeCore)
 	}
@@ -282,7 +283,7 @@ func (s *cursedRenderer) flush(closing bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.flushLocked(closing, s.w, true)
+	return s.flushLocked(closing)
 }
 
 // changed implements renderer. It is what makes flushLocked draw: a first
@@ -291,11 +292,11 @@ func (s *cursedRenderer) changed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.needsRestore || s.forceFlush || s.imgDirty || s.keysOwed || !viewEquals(s.lastView, &s.view)
+	return s.needsRestore || s.pendingErase || s.pendingUpdate || s.imgDirty || s.keysOwed || !viewEquals(s.lastView, &s.view)
 }
 
 // flushLocked is [cursedRenderer.flush] for callers that hold s.mu.
-func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchronizedOutput bool) (bool, error) {
+func (s *cursedRenderer) flushLocked(closing bool) (bool, error) {
 	if !closing && s.viewStale {
 		return false, nil
 	}
@@ -347,14 +348,14 @@ func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchro
 	// Oversized inline frames retain only the rows that fit on the screen.
 	held := frameArea
 	held.Max.Y = min(held.Max.Y, s.height)
-	if !s.needsRestore && !closing && !s.forceFlush && !s.imgDirty && !s.keysOwed && s.lastView != nil && viewEquals(s.lastView, &view) && held == s.cellbuf.Bounds() {
+	if !s.needsRestore && !closing && !s.pendingErase && !s.pendingUpdate && !s.imgDirty && !s.keysOwed && s.lastView != nil && viewEquals(s.lastView, &view) && held == s.cellbuf.Bounds() {
 		// No changes, nothing to do.
 		return false, nil
 	}
 
 	// Whether the text renderer clears the screen, taking images drawn over
 	// the text with it.
-	erased := s.needsRestore || s.forceFlush || frameArea != s.cellbuf.Bounds()
+	erased := s.needsRestore || s.pendingErase || frameArea != s.cellbuf.Bounds()
 
 	resized := frameArea != s.cellbuf.Bounds()
 	if resized {
@@ -536,6 +537,8 @@ func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchro
 			// on top, which is normally ours.
 			_, _ = s.scr.WriteString(ansi.KittyKeyboard(kittyFlags, 1))
 		}
+		// Compare against s.lastView rather than previousView so resuming with
+		// unchanged screen/enhancements pushes the stack without re-querying.
 		if !closing && (s.lastView == nil || view.KeyboardEnhancements != s.lastView.KeyboardEnhancements || view.AltScreen != s.lastView.AltScreen) {
 			// Request keyboard enhancements when they change
 			s.query(ansi.RequestKittyKeyboard)
@@ -606,21 +609,24 @@ func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchro
 		setProgressBar(s, view.ProgressBar)
 	}
 
-	// Report the program status if it's changed.
+	// Report the program status if it's changed. close leaves ProgramStatus in
+	// place, so diff against s.lastView and re-send non-nil status on restore
+	// in case a subprocess overwrote it.
 	var lps *ProgramStatus
-	if previousView != nil {
-		lps = previousView.ProgramStatus
+	if s.lastView != nil {
+		lps = s.lastView.ProgramStatus
 	}
-	if !programStatusEquals(lps, view.ProgramStatus) {
+	if !programStatusEquals(lps, view.ProgramStatus) || (s.needsRestore && view.ProgramStatus != nil) {
 		setProgramStatus(s, lps, view.ProgramStatus)
 	}
 
-	// Report how to resume the program if it's changed.
+	// Report how to resume the program if it's changed. Like ProgramStatus,
+	// close leaves ProgramResume in place.
 	var lpr *ProgramResume
-	if previousView != nil {
-		lpr = previousView.ProgramResume
+	if s.lastView != nil {
+		lpr = s.lastView.ProgramResume
 	}
-	if !programResumeEquals(lpr, view.ProgramResume) {
+	if !programResumeEquals(lpr, view.ProgramResume) || (s.needsRestore && view.ProgramResume != nil) {
 		setProgramResume(s, view.ProgramResume)
 	}
 
@@ -720,7 +726,7 @@ func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchro
 	}
 
 	if s.syncdUpdates {
-		if hasUpdates && wrapSynchronizedOutput {
+		if hasUpdates {
 			// We have synchronized output updates enabled.
 			buf.WriteString(ansi.SetModeSynchronizedOutput)
 		}
@@ -743,7 +749,7 @@ func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchro
 			// it here after writing any updates to the buffer.
 			_, _ = buf.WriteString(ansi.SetModeTextCursorEnable)
 		}
-		if hasUpdates && wrapSynchronizedOutput {
+		if hasUpdates {
 			// Close synchronized output mode.
 			buf.WriteString(ansi.ResetModeSynchronizedOutput)
 		}
@@ -760,14 +766,15 @@ func (s *cursedRenderer) flushLocked(closing bool, output io.Writer, wrapSynchro
 		if s.logger != nil {
 			s.logger.Printf("output: %q", buf.String())
 		}
-		if _, err := io.Copy(output, &buf); err != nil {
+		if _, err := io.Copy(s.w, &buf); err != nil {
 			return true, fmt.Errorf("bubbletea: error flushing update to the writer: %w", err)
 		}
 	}
 
 	s.lastView = &view
 	s.needsRestore = false
-	s.forceFlush = false
+	s.pendingErase = false
+	s.pendingUpdate = false
 	s.imgDirty = false
 
 	return true, nil
@@ -826,7 +833,6 @@ func reset(s *cursedRenderer) {
 	scr.SetMapNewline(s.mapnl)
 	scr.SetScrollOptim(runtime.GOOS != "windows") // disable scroll optimization on Windows due to bugs in some terminals
 	scr.SetGraphemeWidth(s.cellbuf.Method == ansi.GraphemeWidth)
-	scr.SetWidthMethod(s.cellbuf.Method)
 	s.rows, s.checked, s.failed = nil, false, -1
 	s.scr = scr
 }
@@ -848,13 +854,10 @@ func (s *cursedRenderer) resize(w, h int) {
 	// width hasn't changed in inline mode. On the other hand, when using
 	// alt screen mode, we always want to redraw because some terminals
 	// would scroll the screen and our content would be lost.
-	shouldErase := w != s.width || (s.lastView != nil && s.lastView.AltScreen)
-	if shouldErase {
-		s.scr.Erase()
-		s.forceFlush = true
-	}
+	s.scr.Erase()
 	s.width, s.height = w, h
 	s.scr.Resize(s.width, s.height)
+	s.pendingErase = true
 	s.viewStale = true
 	s.mu.Unlock()
 }
@@ -866,7 +869,7 @@ func (s *cursedRenderer) clearScreen() {
 	// screen redraw.
 	s.scr.MoveTo(0, 0)
 	s.scr.Erase()
-	s.forceFlush = true
+	s.pendingErase = true
 	s.mu.Unlock()
 }
 
@@ -932,21 +935,22 @@ func (s *cursedRenderer) setSyncdUpdates(syncd bool) {
 // setWidthMethod implements renderer.
 func (s *cursedRenderer) setWidthMethod(method ansi.Method) {
 	s.mu.Lock()
-	if method == ansi.GraphemeWidth {
-		// Turn on Unicode mode (2027) for accurate grapheme width calculation.
-		// This is needed for proper rendering of wide characters and emojis.
-		_, _ = s.scr.WriteString(ansi.SetModeUnicodeCore)
-	} else if s.cellbuf.Method == ansi.GraphemeWidth {
-		// Turn off Unicode mode if we're switching away from grapheme width
-		// calculation to avoid issues with some terminals that might still be
-		// in Unicode mode and render characters incorrectly.
-		_, _ = s.scr.WriteString(ansi.ResetModeUnicodeCore)
+	if !s.needsRestore {
+		if method == ansi.GraphemeWidth {
+			// Turn on Unicode mode (2027) for accurate grapheme width calculation.
+			// This is needed for proper rendering of wide characters and emojis.
+			_, _ = s.scr.WriteString(ansi.SetModeUnicodeCore)
+		} else if s.cellbuf.Method == ansi.GraphemeWidth {
+			// Turn off Unicode mode if we're switching away from grapheme width
+			// calculation to avoid issues with some terminals that might still be
+			// in Unicode mode and render characters incorrectly.
+			_, _ = s.scr.WriteString(ansi.ResetModeUnicodeCore)
+		}
 	}
 	s.cellbuf.Method = method
 	s.scr.SetGraphemeWidth(method == ansi.GraphemeWidth)
-	s.scr.SetWidthMethod(method)
 	s.checked, s.failed = false, -1 // the rows measure differently: check them again
-	s.forceFlush = true
+	s.pendingUpdate = true
 	s.mu.Unlock()
 }
 
@@ -955,50 +959,6 @@ func (s *cursedRenderer) insertAbove(str string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.insertAboveLocked(str, s.w, true)
-}
-
-// insertAboveAfterRender implements renderer.
-func (s *cursedRenderer) insertAboveAfterRender(str string) error {
-	if len(str) == 0 {
-		return nil
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.view.AltScreen {
-		return nil
-	}
-
-	var buf bytes.Buffer
-	wrapSynchronizedOutput := s.syncdUpdates
-	if _, err := s.flushLocked(false, &buf, !wrapSynchronizedOutput); err != nil {
-		return err
-	}
-	if err := s.insertAboveLocked(str, &buf, !wrapSynchronizedOutput); err != nil {
-		return err
-	}
-	if buf.Len() == 0 {
-		return nil
-	}
-	if wrapSynchronizedOutput {
-		var synchronized bytes.Buffer
-		synchronized.WriteString(ansi.SetModeSynchronizedOutput)
-		synchronized.Write(buf.Bytes())
-		synchronized.WriteString(ansi.ResetModeSynchronizedOutput)
-		if _, err := io.Copy(s.w, &synchronized); err != nil {
-			return fmt.Errorf("bubbletea: error flushing rendered insert above to the writer: %w", err)
-		}
-		return nil
-	}
-	if _, err := io.Copy(s.w, &buf); err != nil {
-		return fmt.Errorf("bubbletea: error flushing rendered insert above to the writer: %w", err)
-	}
-	return nil
-}
-
-func (s *cursedRenderer) insertAboveLocked(str string, output io.Writer, wrapSynchronizedOutput bool) error {
 	if len(str) == 0 {
 		return nil
 	}
@@ -1012,7 +972,7 @@ func (s *cursedRenderer) insertAboveLocked(str string, output io.Writer, wrapSyn
 	// lost. A view that enters the alt screen is left for later: until then,
 	// the lines are still printed on the normal screen, where they persist.
 	if !s.view.AltScreen {
-		if _, err := s.flushLocked(false, output, wrapSynchronizedOutput); err != nil {
+		if _, err := s.flushLocked(false); err != nil {
 			return fmt.Errorf("bubbletea: error flushing before insert above: %w", err)
 		}
 	}
@@ -1087,34 +1047,33 @@ func (s *cursedRenderer) insertAboveLocked(str string, output io.Writer, wrapSyn
 	s.scr.SetPosition(0, 0)
 	if redraw {
 		s.scr.Erase()
-		s.forceFlush = true
+		s.pendingErase = true
 	}
 
 	// Scrolling and inserting lines may move images drawn over the text
 	// differently than the text, so the next frame draws everything again.
 	if s.hasImagesOver() {
 		s.scr.Erase()
-		s.forceFlush = true
-	}
-
-	if s.logger != nil {
-		s.logger.Printf("insert above: %q", sb.String())
+		s.pendingErase = true
 	}
 
 	// A view that enters the alt screen is drawn there by the next flush,
 	// which must not take the lines with it.
 	if redraw && !s.view.AltScreen {
+		if s.logger != nil {
+			s.logger.Printf("insert above: %q", sb.String())
+		}
 		// The lines go out in the same update as the frame drawn below them.
 		_, _ = s.scr.WriteString(sb.String())
-		if _, err := s.flushLocked(false, output, wrapSynchronizedOutput); err != nil {
+		if _, err := s.flushLocked(false); err != nil {
 			return fmt.Errorf("bubbletea: error flushing after insert above: %w", err)
 		}
 		return nil
 	}
 
 	// Insertion leaves the terminal at the live frame's origin. Restore the
-	// displayed cursor even if the next flush skips an unchanged view.
-	if s.lastView != nil && s.lastView.Cursor != nil {
+	// displayed inline cursor even if the next flush skips an unchanged view.
+	if !redraw && s.lastView != nil && !s.lastView.AltScreen && s.lastView.Cursor != nil {
 		cur := s.lastView.Cursor
 		if cur.Y > 0 {
 			sb.WriteString(ansi.CursorDown(cur.Y))
@@ -1125,7 +1084,11 @@ func (s *cursedRenderer) insertAboveLocked(str string, output io.Writer, wrapSyn
 		s.scr.SetPosition(cur.X, cur.Y)
 	}
 
-	_, err := io.WriteString(output, sb.String())
+	if s.logger != nil {
+		s.logger.Printf("insert above: %q", sb.String())
+	}
+
+	_, err := io.WriteString(s.w, sb.String())
 	if err != nil {
 		return fmt.Errorf("bubbletea: error writing insert above to the writer: %w", err)
 	}
