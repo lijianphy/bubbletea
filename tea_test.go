@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -123,6 +126,28 @@ func TestStartupModeQueries(t *testing.T) {
 				t.Error("enabled synchronized output without a terminal reply")
 			}
 		})
+	}
+}
+
+func TestProgramClosesTraceFile(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "trace.log")
+	t.Setenv("TEA_TRACE", tracePath)
+
+	p := NewProgram(quitModel{}, WithInput(nil), WithOutput(io.Discard), WithoutRenderer())
+	if _, err := p.Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	logger, ok := p.logger.(*log.Logger)
+	if !ok {
+		t.Fatalf("logger has type %T, want *log.Logger", p.logger)
+	}
+	traceFile, ok := logger.Writer().(*os.File)
+	if !ok {
+		t.Fatalf("trace writer has type %T, want *os.File", logger.Writer())
+	}
+	if _, err := traceFile.Write([]byte("x")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("trace file remains open after Run: Write error = %v", err)
 	}
 }
 
@@ -252,6 +277,31 @@ func TestTeaWaitKill(t *testing.T) {
 	err := <-errChan
 	if !errors.Is(err, ErrProgramKilled) {
 		t.Fatalf("Expected %v, got %v", ErrProgramKilled, err)
+	}
+}
+
+func TestKillDuringStartupRace(t *testing.T) {
+	t.Parallel()
+	for range 100 {
+		p := NewProgram(&testModel{},
+			WithInput(bytes.NewBuffer(nil)),
+			WithOutput(io.Discard),
+			WithoutSignals(),
+		)
+
+		done := make(chan struct{})
+		go func() {
+			_, _ = p.Run()
+			close(done)
+		}()
+
+		p.Kill()
+
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("program did not stop")
+		}
 	}
 }
 
@@ -566,6 +616,49 @@ func TestTeaSend(t *testing.T) {
 	p.Send(Quit())
 }
 
+func TestProgramPrintAfterExit(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	var in bytes.Buffer
+
+	p := NewProgram(&testModel{},
+		WithInput(&in),
+		WithOutput(&buf),
+	)
+	go p.Send(Quit())
+	if _, err := p.Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name  string
+		print func()
+	}{
+		{"Println", func() { p.Println("after exit") }},
+		{"Printf", func() { p.Printf("after %s", "exit") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			done := make(chan struct{})
+			go func() {
+				tt.print()
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(100 * time.Millisecond):
+				// Receive only after detecting the block. This releases the
+				// direct channel send used before this regression was fixed,
+				// so the test does not leak a goroutine against the old code.
+				<-p.msgs
+				<-done
+				t.Fatal("print blocked after the program exited")
+			}
+		})
+	}
+}
+
 func TestTeaNoRun(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -576,6 +669,74 @@ func TestTeaNoRun(t *testing.T) {
 		WithInput(&in),
 		WithOutput(&buf),
 	)
+}
+
+// runTwiceModel waits for a WindowSizeMsg before quitting, and reports whether
+// that message ever reached Update, so we can tell a real run from a
+// torn-down one.
+type runTwiceModel struct {
+	updated atomic.Bool
+}
+
+// Init returns no command on purpose: the program exits from Update once it
+// has seen a WindowSizeMsg, so the quit is ordered after the observation
+// rather than racing it.
+func (m *runTwiceModel) Init() Cmd { return nil }
+
+func (m *runTwiceModel) Update(msg Msg) (Model, Cmd) {
+	if _, ok := msg.(WindowSizeMsg); ok {
+		m.updated.Store(true)
+		return m, Quit
+	}
+	return m, nil
+}
+
+func (m *runTwiceModel) View() View { return NewView("hello") }
+
+// TestTeaRunTwice is a regression test for running a Program a second time
+// after the first Run returned. Run resets its per-run state (handlers,
+// finished channel) at the top of every call, but before the fix the run
+// context, error channel, and shutdown guard stayed behind: the second run
+// tore down immediately with ErrProgramKilled and its shutdown was skipped,
+// leaving the terminal state it changed unrestored.
+func TestTeaRunTwice(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	var in bytes.Buffer
+
+	m := &runTwiceModel{}
+	p := NewProgram(m,
+		WithInput(&in),
+		WithOutput(&buf),
+	)
+
+	// The program quits from Update once it has observed a WindowSizeMsg, so
+	// every run returns on its own; a bounded wait keeps a genuinely broken
+	// run from hanging the test instead of failing it.
+	run := func(which string) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, err := p.Run()
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s run: unexpected error: %v", which, err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s run: Run did not return; the program never observed a WindowSizeMsg", which)
+		}
+	}
+
+	run("first")
+	m.updated.Store(false)
+
+	run("second")
+	if !m.updated.Load() {
+		t.Error("second run never delivered messages to Update")
+	}
 }
 
 func TestTeaPanic(t *testing.T) {
@@ -633,6 +794,44 @@ func TestTeaGoroutinePanic(t *testing.T) {
 			}
 		}
 	}()
+
+	_, err := p.Run()
+
+	if !errors.Is(err, ErrProgramPanic) {
+		t.Fatalf("Expected %v, got %v", ErrProgramPanic, err)
+	}
+
+	if !errors.Is(err, ErrProgramKilled) {
+		t.Fatalf("Expected %v, got %v", ErrProgramKilled, err)
+	}
+}
+
+// flushPanicRenderer panics on every non-closing flush, simulating a renderer
+// crash inside the ticker goroutine started by startRenderer.
+type flushPanicRenderer struct {
+	nilRenderer
+}
+
+func (flushPanicRenderer) flush(closing bool) (bool, error) {
+	if !closing {
+		panic("flushPanicRenderer")
+	}
+	return false, nil
+}
+
+// Fixes: https://github.com/charmbracelet/bubbletea/issues/1848
+func TestTeaRendererFlushPanic(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	var in bytes.Buffer
+
+	m := &testModel{}
+	p := NewProgram(m,
+		WithInput(&in),
+		WithOutput(&buf),
+		WithoutSignals(),
+	)
+	p.renderer = flushPanicRenderer{}
 
 	_, err := p.Run()
 
@@ -703,6 +902,159 @@ func BenchmarkTeaRun(b *testing.B) {
 	}
 }
 
+// quitModel quits as soon as it starts.
+type quitModel struct{}
+
+func (quitModel) Init() Cmd               { return Quit }
+func (quitModel) Update(Msg) (Model, Cmd) { return quitModel{}, nil }
+func (quitModel) View() View              { return NewView("") }
+
+// TestTeaNoCapabilityQueryWithoutInput is a regression test for
+// https://github.com/charmbracelet/gum/issues/1118: programs without input
+// can't read the terminal's responses to capability queries, so the replies
+// leak into the shell after the program exits. Don't send the queries when
+// input is disabled.
+func TestTeaNoCapabilityQueryWithoutInput(t *testing.T) {
+	t.Parallel()
+
+	query := ansi.RequestModeSynchronizedOutput + ansi.RequestModeUnicodeCore
+	env := []string{"TERM=xterm-256color", "TERM_PROGRAM=ghostty"}
+
+	for _, tt := range []struct {
+		name  string
+		input io.Reader
+		want  bool
+	}{
+		{name: "input disabled", input: nil, want: false},
+		{name: "input enabled", input: bytes.NewReader(nil), want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			p := NewProgram(quitModel{},
+				WithInput(tt.input),
+				WithOutput(&buf),
+				WithEnvironment(env),
+			)
+			if _, err := p.Run(); err != nil {
+				t.Fatal(err)
+			}
+
+			// The queued output may not have been flushed if the program
+			// exited before the first tick, so inspect it too. Reading
+			// p.outputBuf here is deliberate: it checks the buffered bytes
+			// that would have been flushed, without depending on flush
+			// timing (and it ties the test to the renderer's buffer, which
+			// is an intentional trade-off).
+			got := buf.String() + p.outputBuf.String()
+			if strings.Contains(got, query) != tt.want {
+				t.Fatalf("capability query present = %v, want %v; output: %q", !tt.want, tt.want, got)
+			}
+		})
+	}
+}
+
+// terminalQueryCmds lists every command that sends a terminal query whose
+// reply must be read from the input reader.
+var terminalQueryCmds = []Cmd{
+	RequestBackgroundColor,
+	RequestForegroundColor,
+	RequestCursorColor,
+	ReadClipboard,
+	ReadPrimaryClipboard,
+	RequestTerminalVersion,
+	RequestCapability("TN"),
+	RequestCursorPosition,
+}
+
+// queryModel issues every terminal query that needs a reply on the input
+// reader, then quits once each one has been handled.
+type queryModel struct {
+	handled int
+}
+
+func (queryModel) Init() Cmd {
+	return Batch(terminalQueryCmds...)
+}
+
+func (m queryModel) Update(msg Msg) (Model, Cmd) {
+	switch msg.(type) {
+	case backgroundColorMsg, foregroundColorMsg, cursorColorMsg,
+		readClipboardMsg, readPrimaryClipboardMsg, terminalVersion,
+		requestCapabilityMsg, requestCursorPosMsg:
+		// Each query is handled by an intermediate reader that turns the
+		// terminal's reply into a message, so Update only sees the request
+		// messages because the event loop passes them through after the
+		// intermediate reads. If that pass-through ever changes, this test
+		// will hang instead of quitting.
+		m.handled++
+		if m.handled == len(terminalQueryCmds) {
+			return m, Quit
+		}
+	}
+	return m, nil
+}
+
+func (queryModel) View() View { return NewView("") }
+
+// TestTeaNoTerminalQueriesWithoutInput is a regression test for
+// https://github.com/charmbracelet/gum/issues/1118: programs without input
+// can't read the terminal's responses, so query replies leak into the shell
+// after the program exits. No input-dependent query should be sent when input
+// is disabled.
+func TestTeaNoTerminalQueriesWithoutInput(t *testing.T) {
+	t.Parallel()
+
+	queries := []string{
+		ansi.RequestSystemClipboard,
+		ansi.RequestPrimaryClipboard,
+		ansi.RequestBackgroundColor,
+		ansi.RequestForegroundColor,
+		ansi.RequestCursorColor,
+		ansi.RequestNameVersion,
+		ansi.RequestTermcap("TN"),
+		ansi.RequestCursorPositionReport,
+	}
+	env := []string{"TERM=xterm-256color", "TERM_PROGRAM=ghostty"}
+
+	for _, tt := range []struct {
+		name  string
+		input io.Reader
+		want  bool
+	}{
+		{name: "input disabled", input: nil, want: false},
+		{name: "input enabled", input: bytes.NewReader(nil), want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			p := NewProgram(queryModel{},
+				WithInput(tt.input),
+				WithOutput(&buf),
+				WithEnvironment(env),
+			)
+			if _, err := p.Run(); err != nil {
+				t.Fatal(err)
+			}
+
+			// The queued output may not have been flushed if the program
+			// exited before the first tick, so inspect it too. Reading
+			// p.outputBuf here is deliberate: it checks the buffered bytes
+			// that would have been flushed, without depending on flush
+			// timing (and it ties the test to the renderer's buffer, which
+			// is an intentional trade-off).
+			got := buf.String() + p.outputBuf.String()
+			for _, query := range queries {
+				if strings.Contains(got, query) != tt.want {
+					t.Errorf("query %q present = %v, want %v; output: %q", query, !tt.want, tt.want, got)
+				}
+			}
+		})
+	}
+}
+
 // TestProgressBarStateStringOutOfRange is a regression test for
 // https://github.com/charmbracelet/bubbletea/issues/1711: String panicked
 // with an index-out-of-range error for any ProgressBarState outside the
@@ -720,5 +1072,81 @@ func TestProgressBarStateStringOutOfRange(t *testing.T) {
 		if got := s.String(); got == "Unknown" {
 			t.Errorf("ProgressBarState(%d).String() = %q, want a known name", int(s), got)
 		}
+	}
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestTeaRunReturnsWriteError(t *testing.T) {
+	t.Parallel()
+	var in bytes.Buffer
+	in.Write([]byte("q"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	p := NewProgram(&testModel{},
+		WithContext(ctx),
+		WithInput(&in),
+		WithOutput(failWriter{}),
+	)
+	_, err := p.Run()
+	if err == nil {
+		t.Fatal("Run returned nil although every write to the output failed")
+	}
+	if !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("Run error does not wrap the write error: %v", err)
+	}
+	if errors.Is(err, ErrProgramKilled) {
+		t.Fatalf("a write error alone should not report a killed program: %v", err)
+	}
+}
+
+// helloQuitModel draws a line and quits as soon as it starts.
+type helloQuitModel struct{ init Cmd }
+
+func (m helloQuitModel) Init() Cmd               { return m.init }
+func (m helloQuitModel) Update(Msg) (Model, Cmd) { return m, nil }
+func (helloQuitModel) View() View                { return NewView("hello") }
+
+// A write error belongs to the run it happened in: running the program again
+// with a working output returns no error.
+func TestTeaRunWriteErrorDoesNotCarryOver(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	p := NewProgram(helloQuitModel{init: Quit}, WithInput(nil), WithOutput(&buf), WithWindowSize(80, 24))
+	// Pretend an earlier run failed to write.
+	p.ranOnce = true
+	p.keepWriteErr(errors.New("disk full"))
+
+	if _, err := p.Run(); err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if !strings.Contains(buf.String(), "hello") {
+		t.Fatalf("expected the view to be written, got %q", buf.String())
+	}
+}
+
+// printFailWriter fails the writes that print a line above the program.
+type printFailWriter struct{}
+
+func (printFailWriter) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("printed line")) {
+		return 0, errors.New("broken pipe")
+	}
+	return len(b), nil
+}
+
+// Failing to print a line above the program is a write error too.
+func TestTeaRunReturnsPrintWriteError(t *testing.T) {
+	t.Parallel()
+
+	m := helloQuitModel{init: Sequence(Println("printed line"), Quit)}
+	_, err := NewProgram(m, WithInput(nil), WithOutput(printFailWriter{})).Run()
+	if err == nil || !strings.Contains(err.Error(), "broken pipe") {
+		t.Fatalf("expected the print's write error, got %v", err)
 	}
 }
