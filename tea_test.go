@@ -141,6 +141,170 @@ func TestStartupModeQueries(t *testing.T) {
 	}
 }
 
+type syncModeTestModel struct {
+	resized          bool
+	frame            int
+	bumpOnModeReport bool
+}
+
+func (m *syncModeTestModel) Init() Cmd { return nil }
+
+func (m *syncModeTestModel) Update(msg Msg) (Model, Cmd) {
+	switch msg.(type) {
+	case WindowSizeMsg:
+		m.resized = true
+	case ModeReportMsg:
+		if m.bumpOnModeReport {
+			m.frame++
+		}
+	case string:
+		m.frame++
+	}
+	return m, nil
+}
+
+func (m *syncModeTestModel) View() View {
+	// Wait for the initial WindowSizeMsg before rendering "alpha" so tests that
+	// synchronize on "alpha" cannot race with the startup resize redraw.
+	if !m.resized {
+		return NewView("")
+	}
+	if m.frame == 0 {
+		return NewView("alpha")
+	}
+	return NewView("bravo")
+}
+
+// notifyWriter records bytes written under a mutex and signals a channel on
+// every write so tests can synchronize on real renderer flushes without sleeps.
+type notifyWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	written chan struct{}
+}
+
+func (w *notifyWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	select {
+	case w.written <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (w *notifyWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func (w *notifyWriter) waitFor(t *testing.T, substr string) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		if strings.Contains(w.String(), substr) {
+			return
+		}
+		select {
+		case <-w.written:
+		case <-deadline:
+			t.Fatalf("timed out waiting for %q in output %q", substr, w.String())
+		}
+	}
+}
+
+func TestSynchronizedOutputModeReport(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		value            ansi.ModeSetting
+		bumpOnModeReport bool
+		wantSync         bool
+		wantExtraReset   int
+	}{
+		{"ModeReset enables syncdUpdates", ansi.ModeReset, false, true, 0},
+		{"ModeSet enables syncdUpdates and flushes idle view", ansi.ModeSet, false, true, 1},
+		{"ModeSet flushes before same-turn view update", ansi.ModeSet, true, true, 1},
+		{"ModeNotRecognized ignored", ansi.ModeNotRecognized, false, false, 0},
+		{"ModePermanentlySet ignored", ansi.ModePermanentlySet, false, false, 0},
+		{"ModePermanentlyReset ignored", ansi.ModePermanentlyReset, false, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := &notifyWriter{written: make(chan struct{}, 1)}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			p := NewProgram(
+				&syncModeTestModel{bumpOnModeReport: tc.bumpOnModeReport},
+				WithContext(ctx),
+				WithInput(nil),
+				WithOutput(out),
+				WithWindowSize(80, 24),
+				WithEnvironment([]string{"TERM=xterm-256color"}),
+				WithFPS(120),
+			)
+			var runErr error
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, runErr = p.Run()
+			}()
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+
+			// Wait for the initial post-WindowSizeMsg frame before delivering the async DECRPM.
+			out.waitFor(t, "alpha")
+
+			p.Send(ModeReportMsg{Mode: ansi.ModeSynchronizedOutput, Value: tc.value})
+			if tc.bumpOnModeReport {
+				out.waitFor(t, "bravo")
+			} else {
+				if tc.wantExtraReset > 0 {
+					// Even with an unchanged idle view, ModeSet must flush a
+					// standalone ResetModeSynchronizedOutput without any BSU.
+					out.waitFor(t, ansi.ResetModeSynchronizedOutput)
+					if strings.Contains(out.String(), ansi.SetModeSynchronizedOutput) {
+						t.Errorf("unexpected SetModeSynchronizedOutput on idle flush: %q", out.String())
+					}
+				}
+				// Trigger a subsequent view update so syncdUpdates is exercised.
+				p.Send("bump")
+				out.waitFor(t, "bravo")
+			}
+
+			p.Quit()
+			<-done
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			raw := out.String()
+			setCount := strings.Count(raw, ansi.SetModeSynchronizedOutput)
+			resetCount := strings.Count(raw, ansi.ResetModeSynchronizedOutput)
+			if tc.wantSync {
+				if setCount == 0 {
+					t.Errorf("expected SetModeSynchronizedOutput after view update, raw=%q", raw)
+				}
+				if resetCount != setCount+tc.wantExtraReset {
+					t.Errorf("ResetModeSynchronizedOutput count = %d, want %d (setCount=%d, raw=%q)",
+						resetCount, setCount+tc.wantExtraReset, setCount, raw)
+				}
+				if tc.wantExtraReset > 0 {
+					firstReset := strings.Index(raw, ansi.ResetModeSynchronizedOutput)
+					firstSet := strings.Index(raw, ansi.SetModeSynchronizedOutput)
+					if firstReset < 0 || firstSet < 0 || firstReset > firstSet {
+						t.Errorf("expected ModeSet flush ResetModeSynchronizedOutput before first SetModeSynchronizedOutput, raw=%q", raw)
+					}
+				}
+			} else if setCount != 0 || resetCount != 0 {
+				t.Errorf("expected no Mode 2026 sequences, got set=%d reset=%d (raw=%q)", setCount, resetCount, raw)
+			}
+		})
+	}
+}
+
 func TestProgramClosesTraceFile(t *testing.T) {
 	tracePath := filepath.Join(t.TempDir(), "trace.log")
 	t.Setenv("TEA_TRACE", tracePath)

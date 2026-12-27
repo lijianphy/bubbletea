@@ -916,10 +916,17 @@ func (p *Program) eventLoop(model Model, cmds chan Cmd) (Model, error) {
 			case ModeReportMsg:
 				switch msg.Mode {
 				case ansi.ModeSynchronizedOutput:
-					if msg.Value == ansi.ModeReset {
-						// The terminal supports synchronized output and it's
-						// currently disabled, so we can enable it on the renderer.
+					if msg.Value == ansi.ModeReset || msg.Value == ansi.ModeSet {
+						// The terminal supports synchronized output, so we can
+						// enable it on the renderer.
 						p.renderer.setSyncdUpdates(true)
+						if msg.Value == ansi.ModeSet {
+							// Mode 2026 was already active before the program
+							// started; close it so an idle initial screen
+							// flushes immediately rather than waiting for the
+							// next view change or terminal BSU timeout.
+							p.execute(ansi.ResetModeSynchronizedOutput)
+						}
 					}
 				case ansi.ModeUnicodeCore:
 					if msg.Value == ansi.ModeReset || msg.Value == ansi.ModeSet || msg.Value == ansi.ModePermanentlySet {
